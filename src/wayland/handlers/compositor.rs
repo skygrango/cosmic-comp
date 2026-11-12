@@ -21,7 +21,7 @@ use smithay::{
         compositor::{
             Barrier, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
             SurfaceAttributes, SurfaceData, TraversalAction, add_blocker, add_post_commit_hook,
-            add_pre_commit_hook, with_states, with_surface_tree_downward,
+            add_pre_commit_hook, get_parent, with_states, with_surface_tree_downward,
         },
         dmabuf::get_dmabuf,
         drm_syncobj::DrmSyncobjCachedState,
@@ -184,6 +184,15 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            if let Some(mut root) = get_parent(surface) {
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                if let Some(output) = surface_fullscreen_output(&root) {
+                    set_surface_fullscreen_output(surface, Some(&output));
+                }
+            }
+
             let timestamp = with_states(surface, |states| {
                 states
                     .data_map
@@ -336,19 +345,11 @@ impl CompositorHandler for State {
         let mut shell = self.common.shell.write();
 
         // schedule a new render
-        if let Some(output) = shell.visible_output_for_surface(surface) {
-            let is_fullscreen =
-                output
-                    .is_foreground_fullscreen_occupied()
-                    .is_some_and(|cosmic_surface| {
-                        cosmic_surface.has_surface(surface, WindowSurfaceType::ALL)
-                    });
-            if is_fullscreen {
-                output.refresh_fullscreen_occupied_flags();
-                self.backend.schedule_render_fullscreen(output);
-            } else {
-                self.backend.schedule_render(output);
-            }
+        if let Some(output) = surface_fullscreen_output(surface) {
+            output.refresh_fullscreen_occupied_flags();
+            self.backend.schedule_render_fullscreen(&output);
+        } else if let Some(output) = shell.visible_output_for_surface(surface) {
+            self.backend.schedule_render(output);
         }
 
         if mapped {

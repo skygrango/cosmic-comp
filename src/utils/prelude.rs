@@ -15,7 +15,10 @@ use smithay::{
     utils::Rectangle,
     wayland::{
         color::management::{ImageDescription, surface_description_from_states},
-        compositor::{Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes},
+        compositor::{
+            Barrier, BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
+            with_states,
+        },
         dmabuf::get_dmabuf,
         seat::WaylandFocus,
         tearing_control::prefer_async_from_states,
@@ -151,6 +154,61 @@ struct WeakFullscreenOccupied {
 }
 
 struct OutputFullscreenOccupied(RwLock<Option<WeakFullscreenOccupied>>);
+struct SurfaceFullscreenOutput(RwLock<Option<WeakOutput>>);
+
+pub fn surface_fullscreen_output_from_states(states: &SurfaceData) -> Option<Output> {
+    states
+        .data_map
+        .get::<SurfaceFullscreenOutput>()?
+        .0
+        .read()
+        .as_ref()
+        .and_then(WeakOutput::upgrade)
+}
+
+pub fn surface_fullscreen_output(surface: &WlSurface) -> Option<Output> {
+    with_states(surface, surface_fullscreen_output_from_states)
+}
+
+pub fn set_surface_fullscreen_output_from_states(states: &SurfaceData, output: Option<&Output>) {
+    if let Some(output) = output {
+        let state = states
+            .data_map
+            .get_or_insert_threadsafe(|| SurfaceFullscreenOutput(RwLock::new(None)));
+        if state
+            .0
+            .read()
+            .as_ref()
+            .and_then(WeakOutput::upgrade)
+            .as_ref()
+            != Some(output)
+        {
+            *state.0.write() = Some(output.downgrade());
+        }
+    } else if let Some(state) = states.data_map.get::<SurfaceFullscreenOutput>() {
+        if state.0.read().is_some() {
+            *state.0.write() = None;
+        }
+    }
+}
+
+fn clear_surface_fullscreen_output_from_states(states: &SurfaceData, output: &Output) {
+    if let Some(state) = states.data_map.get::<SurfaceFullscreenOutput>() {
+        let should_clear = state.0.read().as_ref().is_some_and(|weak| {
+            let upgraded = weak.upgrade();
+            upgraded.is_none() || upgraded.as_ref() == Some(output)
+        });
+        if should_clear {
+            *state.0.write() = None;
+        }
+    }
+}
+
+pub fn set_surface_fullscreen_output(surface: &WlSurface, output: Option<&Output>) {
+    with_states(surface, |states| {
+        set_surface_fullscreen_output_from_states(states, output);
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct FifoBarrierItem {
@@ -368,21 +426,38 @@ impl OutputExt for Output {
             OutputFullscreenOccupied(parking_lot::RwLock::new(None))
         });
         let lock = &user_data.get::<OutputFullscreenOccupied>().unwrap().0;
-        let should_update = match (&*lock.read(), &occupied) {
-            (Some(current), Some(next)) => {
-                current.surface.upgrade().as_ref() != Some(&next.surface)
-                    || current.is_hdr != next.is_hdr
-                    || current.prefers_async != next.prefers_async
-                    || current.color_description != next.color_description
-            }
-            (None, None) => false,
-            _ => true,
+        let (should_update, prev_surface) = {
+            let guard = lock.read();
+            let prev_surface = guard.as_ref().and_then(|c| c.surface.upgrade());
+            let should_update = match (&*guard, &occupied) {
+                (Some(current), Some(next)) => {
+                    prev_surface.as_ref() != Some(&next.surface)
+                        || current.is_hdr != next.is_hdr
+                        || current.prefers_async != next.prefers_async
+                        || current.color_description != next.color_description
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            (should_update, prev_surface)
         };
         if !should_update {
             return;
         }
 
+        if let Some(ref prev) = prev_surface {
+            if occupied.as_ref().map(|o| &o.surface) != Some(prev) {
+                prev.with_surfaces(|_, states| {
+                    clear_surface_fullscreen_output_from_states(states, self);
+                });
+            }
+        }
+
         if let Some(ref mut occ) = occupied {
+            occ.surface.with_surfaces(|_, states| {
+                set_surface_fullscreen_output_from_states(states, Some(self));
+            });
+
             // Check output HDR status, reference white, and peak luminance
             let (output_hdr_enabled, output_ref_white, output_peak) = user_data
                 .get::<HdrOutputState>()
